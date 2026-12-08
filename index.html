@@ -1,0 +1,883 @@
+<!doctype html><html><head><meta charset=utf8><meta name=viewport content="width=device-width,initial-scale=1,viewport-fit=cover"><style>:root{color-scheme:light;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}html{scroll-padding-top:env(safe-area-inset-top,0px)}body{margin:0;padding:0;font:14px -apple-system,BlinkMacSystemFont,sans-serif;background:#fff;color:#000}img{max-width:100%}[hidden]:not([hidden=until-found i]){display:none!important}</style></head><body>
+<title>[데일리 케쥬얼] 반동 KICKSHOT (2026-12-08)</title>
+<meta name="claude:search" content="쏜 반대쪽으로 날아가는 반동을 이용해 움직이는 1화면 핀볼 슈팅 케쥬얼 게임입니다. 적을 정해진 수만큼 처치하면 스테이지를 클리어하고, 구멍 배치와 범퍼, 발판, 슬링샷이 다른 6가지 맵을 차례로 지나갑니다.">
+<meta name="claude:viewport-fit-sides" content="cover">
+<style>
+/* VOICE occasion: arcade game
+   IDEA a small pinball cabinet where the gun is the flipper, a new table each stage
+   PICTURE the playfield itself, full screen
+   COLOUR per-map cabinet colour, chrome ball, mint/orange/pink/yellow targets
+   TYPE system sans, heavy weight on canvas
+   LAYOUT canvas letterboxed to 420x720 on every screen */
+html,body{height:100%;margin:0;background:#120819;overflow:hidden;touch-action:none;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none;overscroll-behavior:none}
+canvas{display:block;width:100%;height:100%;touch-action:none;cursor:crosshair}
+</style>
+<canvas id="c" aria-label="반동 KICKSHOT 게임 화면"></canvas>
+<script>
+/* 반동 KICKSHOT — 2026-12-08 — v0.4
+   v0.1 — 첫 프로토타입: 사격 반동 이동, 좌우 바닥 패드 + 가운데 배수구, 적 4종, 공중 콤보, 디버그 모드, 자동 플레이 봇
+   v0.1 QA — 무적·봇 판이 하이스코어를 덮어쓰던 문제 수정, 타이틀 글자와 범퍼 겹침 수정, 방향키와 겹치지 않게 WASD 제거(D=디버그)
+   v0.2 — 이동 예고선(마우스를 올리거나 누르면 '여기로 날아감' 화살표와 예상 경로 점선), 공기 저항 0.5→1.8(옆으로 미끄러지는 거리 약 1/3)
+   v0.3 — 시간 단계 → 스테이지 진행(처치 수 달성 시 클리어), 맵 6종(구멍 배치·움직이는 범퍼·공중 발판·슬링샷·움직이는 구멍), 클리어 보너스·방어막 +1, 6스테이지 뒤 1바퀴마다 15% 어려워짐
+   v0.4 — QA(ChatGPT 교차 검토) 반영: 클리어 연출 중 게임 정지(낙하·사격 없음), 마지막 처치와 적 통과가 같은 순간이면 클리어 우선, 바닥 착지를 닿은 순간 위치로 판정, 구멍 속 공이 패드 옆면을 뚫지 않음, 슬링샷이 공을 바깥벽 밖으로 밀지 않음, 예고선이 패드·범퍼·발판까지 계산하고 화살표는 실제 움직일 방향, 짧은 클릭·히트스톱 중 클릭도 사격, 두 손가락 터치 시 첫 손가락 유지, 일시정지 해제 입력은 사격 안 함, 총알은 먼저 닿는 적을 맞힘, 디버그 조작한 판은 기록 저장 안 함, 다른 탭 기록 보존, 히트스톱 3틱, 안전 영역 터치 좌표 보정 */
+{
+const CONFIG = {
+  W: 420, H: 720, STEP: 1 / 60, MAX_FRAME: 0.25,
+  gravity: 900, maxSpeed: 950, airDragX: 1.8,
+  guideTime: 0.55, guideDots: 11,
+  ballR: 13,
+  recoil: 340, fireCooldown: 0.11, ammoMax: 6, ammoRegen: 2.8, ammoOnKill: 1, ammoOnRam: 3,
+  bulletSpeed: 900, bulletR: 4, bulletLife: 1.0,
+  floorY: 680, padBounce: 640, padKeep: 0.8, wallRest: 0.8,
+  bumperKick: 520, bumperScore: 10, barRest: 0.9, barScore: 5, barHalf: 4, // 튕김 벽 판정 두께 절반(그림 8px)
+  safetyNet: 6,           // 1스테이지 첫 그물(초)
+  stageNet: 3,            // 2스테이지부터 시작 그물(초)
+  shields: 3,
+  clearTime: 1.6, clearBonus: 500, clearPopScore: 50, introTime: 2.0,
+  loopScale: 0.15,        // 한 바퀴 돌 때마다 적 속도·생성 빈도 +15%
+  minSpawn: 0.4, maxEnemySpeed: 160,
+  comboStep: 0.25, comboMaxMult: 5, ramMult: 2,
+  spikeKnock: 520, spikeImmune: 0.3,
+  hitstop: 0.05, hitstopRam: 0.08, shakeKill: 4, shakeRam: 9, shakeHurt: 14, shakeDecay: 30,
+  restartDelay: 0.6, hintTime: 5,
+  enemies: {
+    basic: { r: 14, hp: 1, score: 100, speedMul: 1.0, color: '#5ef2c2' },
+    tank:  { r: 20, hp: 3, score: 250, speedMul: 0.7, color: '#ff9a3c' },
+    spike: { r: 15, hp: 2, score: 200, speedMul: 0.9, color: '#ff4f8b' },
+    zig:   { r: 13, hp: 1, score: 150, speedMul: 1.1, color: '#ffe14d', amp: 60, freq: 2.2 },
+  },
+  // 맵(스테이지). pads: 바닥에서 튕겨 주는 구간 [x0,x1], 나머지는 구멍. drainMove가 있으면 구멍이 움직인다.
+  // bumpers: mx/my = 움직임 폭, f = 속도. bars: 튕김 벽(kick = 최소 튕김 속도, 0이면 그냥 반사)
+  maps: [
+    { name: '연습장', bg: '#1d0f2b', stripe: '#26143a', kills: 8, spawn: 1.5, speed: 55, mix: { basic: 1 },
+      start: [105, 520], pads: [[0, 155], [265, 420]],
+      bumpers: [{ x: 105, y: 340, r: 22 }, { x: 315, y: 340, r: 22 }], bars: [] },
+    { name: '쌍둥이 구멍', bg: '#0e2230', stripe: '#13303f', kills: 10, spawn: 1.3, speed: 60, mix: { basic: 0.7, tank: 0.3 },
+      start: [210, 520], pads: [[0, 90], [170, 250], [330, 420]],
+      bumpers: [{ x: 210, y: 300, r: 26 }], bars: [] },
+    { name: '흔들 범퍼', bg: '#2c0f1c', stripe: '#3a1526', kills: 12, spawn: 1.15, speed: 66, mix: { basic: 0.5, tank: 0.25, spike: 0.25 },
+      start: [90, 520], pads: [[0, 150], [270, 420]],
+      bumpers: [{ x: 120, y: 300, r: 22, mx: 70, f: 0.7 }, { x: 300, y: 430, r: 22, mx: -70, f: 0.7 }, { x: 210, y: 190, r: 16 }], bars: [] },
+    { name: '공중 발판', bg: '#122a17', stripe: '#18361e', kills: 12, spawn: 1.05, speed: 70, mix: { basic: 0.4, tank: 0.2, spike: 0.2, zig: 0.2 },
+      start: [80, 520], pads: [[0, 140], [280, 420]],
+      bumpers: [{ x: 210, y: 300, r: 20 }],
+      bars: [{ x1: 150, y1: 480, x2: 270, y2: 480, kick: 600 }, { x1: 30, y1: 240, x2: 100, y2: 280, kick: 0 }, { x1: 390, y1: 240, x2: 320, y2: 280, kick: 0 }] },
+    { name: '깔때기', bg: '#2e2210', stripe: '#3b2c15', kills: 14, spawn: 0.95, speed: 76, mix: { basic: 0.35, tank: 0.2, spike: 0.25, zig: 0.2 },
+      start: [60, 480], pads: [[0, 150], [270, 420]],
+      bumpers: [{ x: 120, y: 280, r: 20 }, { x: 300, y: 280, r: 20 }],
+      bars: [{ x1: 8, y1: 560, x2: 146, y2: 670, kick: 450 }, { x1: 412, y1: 560, x2: 274, y2: 670, kick: 450 }] },
+    { name: '떠도는 구멍', bg: '#13132f', stripe: '#1b1b3e', kills: 14, spawn: 0.85, speed: 82, mix: { basic: 0.3, tank: 0.2, spike: 0.25, zig: 0.25 },
+      start: [70, 520], drainMove: { width: 140, amp: 100, f: 0.55 },
+      bumpers: [{ x: 105, y: 300, r: 22 }, { x: 315, y: 300, r: 22 }, { x: 210, y: 230, r: 16 }], bars: [] },
+  ],
+  maxParticles: 400, bestKey: 'kickshot_best_v1',
+};
+
+const cv = document.getElementById('c');
+const ctx = cv.getContext('2d');
+const W = CONFIG.W, H = CONFIG.H;
+let view = { s: 1, ox: 0, oy: 0, dpr: 1 };
+
+function resize() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const r = cv.getBoundingClientRect();
+  const cw = r.width || window.innerWidth, ch = r.height || window.innerHeight;
+  cv.width = Math.round(cw * dpr); cv.height = Math.round(ch * dpr);
+  const s = Math.min(cw / W, ch / H);
+  view = { s, ox: (cw - W * s) / 2, oy: (ch - H * s) / 2, dpr, cw, ch };
+}
+window.addEventListener('resize', resize);
+resize();
+
+// ---------- 시드 랜덤 ----------
+function mulberry32(a) { return function () { a |= 0; a = a + 0x6D2B79F5 | 0; let t = Math.imul(a ^ a >>> 15, 1 | a); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
+
+let params; try { params = new URLSearchParams(location.search); } catch (e) { params = new URLSearchParams(''); }
+const DBG = { on: params.get('debug') === '1', invincible: false, speeds: [0.25, 1, 2, 4], speedIdx: 1, paused: false, stepOnce: false, bot: false, hitbox: true, fixedSeed: params.get('seed') !== null ? (parseInt(params.get('seed'), 10) >>> 0) : null, fps: 60, frames: 0, fpsT: 0, log: [] };
+
+// ---------- 하이스코어 ----------
+function loadBest() { try { return parseInt(localStorage.getItem(CONFIG.bestKey) || '0', 10) || 0; } catch (e) { return 0; } }
+function saveBest(v) { try { localStorage.setItem(CONFIG.bestKey, String(v)); } catch (e) { } }
+let best = loadBest();
+
+// ---------- 소리 ----------
+let actx = null;
+function audioInit() { if (actx) { if (actx.state === 'suspended') actx.resume().catch(() => { }); return; } try { actx = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) { actx = null; } }
+function tone(f, dur, type, vol, f2, delay) {
+  if (!actx) return;
+  try {
+    const t = actx.currentTime + (delay || 0), o = actx.createOscillator(), g = actx.createGain();
+    o.type = type || 'square'; o.frequency.setValueAtTime(f, t);
+    if (f2) o.frequency.exponentialRampToValueAtTime(Math.max(20, f2), t + dur);
+    g.gain.setValueAtTime(vol || 0.08, t); g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    o.connect(g); g.connect(actx.destination); o.start(t); o.stop(t + dur + 0.02);
+  } catch (e) { }
+}
+const SFX = {
+  shoot: () => tone(520, 0.06, 'square', 0.04, 260),
+  empty: () => tone(120, 0.04, 'square', 0.03),
+  kill: (m) => { tone(330 + Math.min(m, 12) * 60, 0.12, 'triangle', 0.1, 900 + Math.min(m, 12) * 80); },
+  ram: () => { tone(160, 0.18, 'sawtooth', 0.12, 60); tone(880, 0.1, 'triangle', 0.08, 1400); },
+  hit: () => tone(240, 0.05, 'square', 0.05),
+  pad: () => tone(200, 0.08, 'sine', 0.08, 320),
+  bar: () => tone(660, 0.06, 'sine', 0.06, 880),
+  bumper: () => tone(1046, 0.09, 'sine', 0.07, 1318),
+  spike: () => tone(90, 0.2, 'sawtooth', 0.12, 50),
+  breach: () => tone(140, 0.3, 'sawtooth', 0.12, 70),
+  clear: () => { [523, 659, 784, 1046].forEach((f, i) => tone(f, 0.16, 'triangle', 0.09, f * 1.01, i * 0.09)); },
+  over: () => { tone(400, 0.5, 'triangle', 0.12, 60); },
+};
+
+// ---------- 입력 ----------
+const keys = new Set();
+const ptr = { down: false, x: 0, y: 0, id: null, hover: false };
+let state = 'title', G = null, titleT = 0, overT = 0, autoPaused = false;
+
+function toLogical(cx, cy) { const r = cv.getBoundingClientRect(); return { x: (cx - r.left - view.ox) / view.s, y: (cy - r.top - view.oy) / view.s }; }
+let pending = null; // 짧은 입력 버퍼: 다음 물리 틱 사이에 눌렀다 뗀 입력도 1발 쏜다 (KS-009)
+const PENDING_MS = 250;
+function anyPress() {
+  audioInit();
+  if (autoPaused) { autoPaused = false; if (G) G.needRelease = true; pending = null; return true; } // 계속하기 입력은 사격으로 쓰지 않음 (KS-022)
+  if (state === 'title') { startGame(); return true; }
+  if (state === 'over' && overT >= CONFIG.restartDelay) { startGame(); return true; }
+  return false;
+}
+const GAME_KEYS = ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Space', 'Enter'];
+window.addEventListener('keydown', (e) => {
+  if (GAME_KEYS.includes(e.code)) e.preventDefault();
+  if (e.repeat) { return; }
+  if (handleDebugKey(e)) return;
+  keys.add(e.code);
+  if (state !== 'play' || autoPaused) { anyPress(); return; }
+  const k = keyDir(); if (k) { pending = { key: true, x: k.x, y: k.y, at: performance.now() }; if (G) G.needRelease = false; }
+});
+window.addEventListener('keyup', (e) => { keys.delete(e.code); });
+window.addEventListener('blur', () => { keys.clear(); ptr.down = false; ptr.hover = false; });
+cv.addEventListener('pointerdown', (e) => {
+  e.preventDefault();
+  if (ptr.down && ptr.id !== e.pointerId) { if (state !== 'play' || autoPaused) anyPress(); return; } // 두 번째 손가락은 조준을 빼앗지 않음 (KS-010)
+  try { cv.setPointerCapture(e.pointerId); } catch (_) { }
+  const p = toLogical(e.clientX, e.clientY); ptr.x = p.x; ptr.y = p.y; ptr.down = true; ptr.id = e.pointerId;
+  if (e.pointerType === 'mouse') ptr.hover = true;
+  if (state !== 'play' || autoPaused) { anyPress(); return; }
+  pending = { key: false, x: p.x, y: p.y, at: performance.now() };
+  if (G) G.needRelease = false;
+});
+cv.addEventListener('pointermove', (e) => {
+  if (ptr.down ? e.pointerId === ptr.id : e.pointerType === 'mouse') { const p = toLogical(e.clientX, e.clientY); ptr.x = p.x; ptr.y = p.y; }
+  if (e.pointerType === 'mouse') ptr.hover = true;
+});
+cv.addEventListener('pointerleave', (e) => { if (e.pointerType === 'mouse') ptr.hover = false; });
+function ptrUp(e) { if (e.pointerId === ptr.id) { ptr.down = false; ptr.id = null; } }
+cv.addEventListener('pointerup', ptrUp);
+cv.addEventListener('pointercancel', ptrUp);
+cv.addEventListener('lostpointercapture', ptrUp); // KS-021
+cv.addEventListener('contextmenu', (e) => e.preventDefault());
+document.addEventListener('touchmove', (e) => e.preventDefault(), { passive: false });
+document.addEventListener('gesturestart', (e) => e.preventDefault());
+document.addEventListener('dblclick', (e) => e.preventDefault());
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) { keys.clear(); ptr.down = false; if (state === 'play') autoPaused = true; }
+  lastT = performance.now(); acc = 0;
+});
+
+function handleDebugKey(e) {
+  const c = e.code;
+  if (c === 'KeyD') { DBG.on = !DBG.on; return true; }
+  if (!DBG.on) return false;
+  // 판에 영향을 주는 디버그 조작을 하면 그 판은 기록 저장 안 함 (KS-011)
+  if (G && state === 'play' && ['KeyI', 'Digit1', 'Digit3', 'Digit4', 'KeyP', 'KeyN', 'KeyB', 'BracketRight', 'KeyE'].includes(c)) G.tainted = true;
+  if (c === 'KeyI') { DBG.invincible = !DBG.invincible; return true; }
+  if (c === 'Digit1' || c === 'Digit2' || c === 'Digit3' || c === 'Digit4') { DBG.speedIdx = +c.slice(-1) - 1; return true; }
+  if (c === 'KeyP') { DBG.paused = !DBG.paused; return true; }
+  if (c === 'KeyN') { DBG.stepOnce = true; return true; }
+  if (c === 'KeyB') { DBG.bot = !DBG.bot; return true; }
+  if (c === 'KeyH') { DBG.hitbox = !DBG.hitbox; return true; }
+  if (c === 'KeyL') { DBG.fixedSeed = DBG.fixedSeed === null && G ? G.seed : null; return true; }
+  if (c === 'BracketRight' && G && state === 'play') { G.tainted = true; if (G.phase === 'play') clearStage(); return true; }
+  if (c === 'KeyE' && G && state === 'play') { const ty = ['basic', 'tank', 'spike', 'zig'][G.dbgSpawn++ % 4]; spawnEnemy(ty); return true; }
+  return false;
+}
+
+// ---------- 스테이지 ----------
+function mapOf(n) { return CONFIG.maps[n % CONFIG.maps.length]; }
+function loopOf(n) { return Math.floor(n / CONFIG.maps.length); }
+function stageParams(n) {
+  const m = mapOf(n), k = 1 + loopOf(n) * CONFIG.loopScale;
+  return {
+    spawn: Math.max(CONFIG.minSpawn, m.spawn / k),
+    speed: Math.min(CONFIG.maxEnemySpeed, m.speed * k),
+    kills: m.kills + loopOf(n) * 2,
+  };
+}
+// 지금 바닥 패드 구간(움직이는 구멍 포함)
+function padsAt(m, t) {
+  if (!m.drainMove) return m.pads;
+  const d = m.drainMove, half = d.width / 2;
+  let c = W / 2 + Math.sin(t * d.f) * d.amp;
+  c = Math.max(half + 20, Math.min(W - half - 20, c));
+  return [[0, c - half], [c + half, W]];
+}
+function onPad(pads, x) { for (const p of pads) if (x >= p[0] && x <= p[1]) return true; return false; }
+function drainAround(pads, x) { // x가 들어 있는 구멍 [왼쪽 끝, 오른쪽 끝]
+  let l = 0, r = W;
+  for (const p of pads) { if (p[1] <= x) l = Math.max(l, p[1]); if (p[0] >= x) r = Math.min(r, p[0]); }
+  return [l, r];
+}
+function bumperPos(bm, t) { const s = Math.sin(t * (bm.f || 0) * Math.PI * 2 / 2); return { x: bm.x + (bm.mx || 0) * s, y: bm.y + (bm.my || 0) * s, r: bm.r }; }
+
+// ---------- 게임 상태 ----------
+function newGame(seed) {
+  return {
+    seed, rng: mulberry32(seed), t: 0, score: 0, combo: 0, maxCombo: 0, kills: 0, shields: CONFIG.shields,
+    stage: 0, stageT: 0, stageKills: 0, phase: 'play', clearT: 0, netTime: CONFIG.safetyNet,
+    ball: { x: 0, y: 0, vx: 0, vy: 0, spikeImmune: 0 },
+    bullets: [], enemies: [], particles: [], floaters: [],
+    spawnTimer: 1.0, ammo: CONFIG.ammoMax, cooldown: 0, shake: 0, hitstop: 0,
+    bumperFlash: [], barFlash: [], padFlash: 0, breachFlash: 0,
+    needRelease: true, tainted: false, cause: '', dbgSpawn: 0, lastAim: { x: 0, y: 1 },
+  };
+}
+function enterStage(n) {
+  const m = mapOf(n);
+  G.stage = n; G.stageT = 0; G.stageKills = 0; G.phase = 'play';
+  G.netTime = n === 0 ? CONFIG.safetyNet : CONFIG.stageNet;
+  G.enemies = []; G.bullets = []; G.spawnTimer = 1.0;
+  G.clearT = 0; G.hitstop = 0; G.cooldown = 0; G.needRelease = true; pending = null;
+  G.ball.x = m.start[0]; G.ball.y = m.start[1]; G.ball.vx = 0; G.ball.vy = -200; G.ball.spikeImmune = 0;
+  G.bumperFlash = m.bumpers.map(() => 0); G.barFlash = m.bars.map(() => 0);
+}
+function startGame() {
+  const seed = DBG.fixedSeed !== null ? DBG.fixedSeed : (Math.random() * 4294967295) >>> 0;
+  G = newGame(seed);
+  enterStage(0);
+  state = 'play'; overT = 0;
+}
+function clearStage() {
+  G.phase = 'clear'; G.clearT = CONFIG.clearTime;
+  let pop = 0;
+  for (const e of G.enemies) { pop += CONFIG.clearPopScore; burst(e.x, e.y, CONFIG.enemies[e.type].color, 14, 260, 0.5); }
+  G.enemies = []; G.bullets = [];
+  const bonus = CONFIG.clearBonus * (G.stage + 1) + pop;
+  G.score += bonus;
+  const healed = G.shields < CONFIG.shields;
+  G.shields = Math.min(CONFIG.shields, G.shields + 1);
+  floater(W / 2, 330, '보너스 +' + bonus + (healed ? ' · 방어막 +1' : ''), '#ffe14d', true);
+  G.shake = Math.max(G.shake, 6);
+  SFX.clear();
+}
+
+function spawnEnemy(type) {
+  const E = CONFIG.enemies[type], sp = stageParams(G.stage), r = G.rng;
+  const margin = E.r + 10 + (type === 'zig' ? E.amp : 0);
+  const x = margin + r() * (W - margin * 2);
+  G.enemies.push({ type, x, baseX: x, y: -E.r - 4, r: E.r, hp: E.hp, maxHp: E.hp, vy: sp.speed * E.speedMul * (0.9 + 0.2 * r()), ph: r() * 6.28, flash: 0, age: 0 });
+}
+function pickType() {
+  const mix = mapOf(G.stage).mix; let sum = 0; for (const k in mix) sum += mix[k];
+  let v = G.rng() * sum; for (const k in mix) { v -= mix[k]; if (v <= 0) return k; } return 'basic';
+}
+function mult() { return Math.min(1 + G.combo * CONFIG.comboStep, CONFIG.comboMaxMult); }
+
+function burst(x, y, color, n, spd, life) {
+  for (let i = 0; i < n; i++) {
+    if (G.particles.length >= CONFIG.maxParticles) G.particles.shift();
+    const a = Math.random() * Math.PI * 2, s = spd * (0.3 + Math.random() * 0.7);
+    G.particles.push({ x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s, life: life * (0.6 + Math.random() * 0.4), max: life, color, size: 2 + Math.random() * 3 });
+  }
+}
+function floater(x, y, text, color, big) { G.floaters.push({ x, y, text, color, life: 0.9, big: !!big }); }
+
+function killEnemy(e, byRam) {
+  G.combo++; G.maxCombo = Math.max(G.maxCombo, G.combo); G.kills++; G.stageKills++;
+  const base = CONFIG.enemies[e.type].score;
+  const pts = Math.round(base * mult() * (byRam ? CONFIG.ramMult : 1));
+  G.score += pts;
+  G.ammo = Math.min(CONFIG.ammoMax, G.ammo + (byRam ? CONFIG.ammoOnRam : CONFIG.ammoOnKill));
+  G.hitstop = Math.max(G.hitstop, byRam ? CONFIG.hitstopRam : CONFIG.hitstop);
+  G.shake = Math.max(G.shake, byRam ? CONFIG.shakeRam : CONFIG.shakeKill);
+  burst(e.x, e.y, CONFIG.enemies[e.type].color, byRam ? 26 : 16, byRam ? 380 : 260, 0.5);
+  floater(e.x, e.y - 10, (byRam ? '박치기! ' : '') + '+' + pts, byRam ? '#ffffff' : CONFIG.enemies[e.type].color, byRam);
+  if (byRam) SFX.ram(); else SFX.kill(G.combo);
+  e.dead = true;
+}
+function endGame(cause) {
+  if (state !== 'play') return;
+  G.cause = cause; state = 'over'; overT = 0;
+  best = Math.max(best, loadBest()); // 다른 탭에서 세운 기록을 덮어쓰지 않게 (KS-012)
+  const isBest = !G.tainted && G.score > best;
+  if (isBest) { best = G.score; saveBest(best); }
+  G.newBest = isBest;
+  G.shake = CONFIG.shakeHurt;
+  SFX.over();
+  const rec = { game: '반동 KICKSHOT v0.4', survival: +G.t.toFixed(2), score: G.score, cause, seed: G.seed, stage: G.stage + 1, map: mapOf(G.stage).name, maxCombo: G.maxCombo, kills: G.kills };
+  DBG.log.push(rec); if (DBG.log.length > 20) DBG.log.shift();
+  try { console.log('[KICKSHOT] 판 종료', JSON.stringify(rec)); } catch (e) { }
+}
+
+// ---------- 조준 ----------
+function keyDir() {
+  let dx = 0, dy = 0;
+  if (keys.has('ArrowLeft')) dx -= 1;
+  if (keys.has('ArrowRight')) dx += 1;
+  if (keys.has('ArrowUp')) dy -= 1;
+  if (keys.has('ArrowDown')) dy += 1;
+  if (!dx && !dy) return null;
+  const l = Math.hypot(dx, dy); return { x: dx / l, y: dy / l };
+}
+function getAim() {
+  const b = G.ball;
+  if (DBG.on && DBG.bot) return botAim();
+  const k = keyDir(); if (k) return { fire: true, x: k.x, y: k.y };
+  if (ptr.down) {
+    const ax = ptr.x - b.x, ay = ptr.y - b.y; const l = Math.hypot(ax, ay);
+    if (l < 1) return { fire: true, x: 0, y: 1 };
+    return { fire: true, x: ax / l, y: ay / l };
+  }
+  if (pending && performance.now() - pending.at < PENDING_MS) {
+    if (pending.key) return { fire: true, x: pending.x, y: pending.y, tap: true };
+    const ax = pending.x - b.x, ay = pending.y - b.y; const l = Math.hypot(ax, ay);
+    return l < 1 ? { fire: true, x: 0, y: 1, tap: true } : { fire: true, x: ax / l, y: ay / l, tap: true };
+  }
+  pending = null;
+  return { fire: false, x: 0, y: 0 };
+}
+function botAim() {
+  const b = G.ball, pads = padsAt(mapOf(G.stage), G.stageT);
+  const netOn = G.stageT < G.netTime;
+  // 가장 가까운 패드 가운데
+  let px = W / 2, bestD = 1e9;
+  for (const p of pads) { const cx = Math.max(p[0] + 20, Math.min(p[1] - 20, b.x)); const d = Math.abs(cx - b.x); if (d < bestD) { bestD = d; px = cx; } }
+  const overDrain = !onPad(pads, b.x - 10) || !onPad(pads, b.x + 10);
+  if (!netOn && overDrain && b.y > 430 && b.vy > -100) {
+    const side = px > b.x ? 1 : -1; const l = Math.hypot(0.6, 1);
+    return { fire: true, x: (-side * 0.6) / l, y: 1 / l };
+  }
+  if (b.y > 600 && b.vy > 0 && G.ammo > 1) return { fire: true, x: 0, y: 1 };
+  let target = null;
+  for (const e of G.enemies) if (!e.dead && (!target || e.y > target.y)) target = e;
+  if (target && G.ammo >= 2) {
+    const tx = target.x - b.x, ty = target.y - b.y; const l = Math.hypot(tx, ty) || 1;
+    return { fire: true, x: tx / l, y: ty / l };
+  }
+  if (overDrain && G.ammo >= 3) return { fire: true, x: px > b.x ? -1 : 1, y: 0 };
+  return { fire: false, x: 0, y: 0 };
+}
+
+// ---------- 업데이트 ----------
+function segCircle(x1, y1, x2, y2, cx, cy, r) {
+  const dx = x2 - x1, dy = y2 - y1, l2 = dx * dx + dy * dy;
+  let t = l2 > 0 ? ((cx - x1) * dx + (cy - y1) * dy) / l2 : 0; t = Math.max(0, Math.min(1, t));
+  const px = x1 + dx * t - cx, py = y1 + dy * t - cy; return px * px + py * py <= r * r;
+}
+// 선분(x1,y1)→(x2,y2)이 원(중심 cx,cy 반지름 r)에 처음 닿는 비율 t(0~1), 안 닿으면 null
+function sweepT(x1, y1, x2, y2, cx, cy, r) {
+  const dx = x2 - x1, dy = y2 - y1, fx = x1 - cx, fy = y1 - cy;
+  const c = fx * fx + fy * fy - r * r; if (c <= 0) return 0;
+  const a = dx * dx + dy * dy; if (a < 1e-9) return null;
+  const bb = 2 * (fx * dx + fy * dy), disc = bb * bb - 4 * a * c; if (disc < 0) return null;
+  const t = (-bb - Math.sqrt(disc)) / (2 * a); return t >= 0 && t <= 1 ? t : null;
+}
+// 바닥의 구멍 목록 [[왼쪽, 오른쪽], …]
+function drainsOf(pads) {
+  const out = []; let x = 0;
+  const ps = pads.slice().sort((a, b) => a[0] - b[0]);
+  for (const p of ps) { if (p[0] > x) out.push([x, p[0]]); x = Math.max(x, p[1]); }
+  if (x < W) out.push([x, W]);
+  return out;
+}
+function clampWalls(b) {
+  const C = CONFIG;
+  if (b.x < C.ballR) { b.x = C.ballR; b.vx = Math.abs(b.vx) * C.wallRest; }
+  if (b.x > W - C.ballR) { b.x = W - C.ballR; b.vx = -Math.abs(b.vx) * C.wallRest; }
+  if (b.y < C.ballR) { b.y = C.ballR; b.vy = Math.abs(b.vy) * C.wallRest; }
+}
+// 공 물리 1틱. 실제 게임과 예고선이 같은 함수를 쓴다(KS-008). ev가 있으면 충돌 이벤트를 알려준다.
+// 반환: 'fall'(화면 아래로 떨어짐) 또는 null
+function stepBall(b, m, t, dt, safe, ev) {
+  const C = CONFIG;
+  b.vy += C.gravity * dt;
+  b.vx -= b.vx * C.airDragX * dt;
+  const sp = Math.hypot(b.vx, b.vy);
+  if (sp > C.maxSpeed) { b.vx *= C.maxSpeed / sp; b.vy *= C.maxSpeed / sp; }
+  const px = b.x, py = b.y;
+  b.x += b.vx * dt; b.y += b.vy * dt;
+  clampWalls(b);
+  const pads = padsAt(m, t), contactY = C.floorY - C.ballR;
+  // 바닥 착지: 바닥선에 닿은 순간의 x로 패드 판정 (KS-005)
+  let landed = false;
+  if (b.vy > 0 && b.y >= contactY) {
+    let hx = b.x, crossing = py <= contactY + 0.001;
+    if (crossing && b.y > py) hx = px + (b.x - px) * ((contactY - py) / (b.y - py));
+    if ((crossing && onPad(pads, hx)) || (safe && b.y <= contactY + 24)) {
+      b.y = contactY; b.vy = -Math.max(C.padBounce, b.vy * C.padKeep); landed = true;
+      if (ev && ev.pad) ev.pad(b.x);
+    }
+  }
+  // 바닥선 아래(구멍 속)에 있는 공은 구멍 밖, 즉 패드 옆면 안으로 들어가지 못한다 (KS-004, KS-006)
+  if (!landed && b.y + C.ballR > C.floorY + 0.5) {
+    const ds = drainsOf(pads); let best = null, bd = 1e9;
+    const ref = onPad(pads, px) ? b.x : px; // 이전 위치가 들어 있던 구멍 우선
+    for (const d of ds) { const dd = ref < d[0] ? d[0] - ref : ref > d[1] ? ref - d[1] : 0; if (dd < bd) { bd = dd; best = d; } }
+    if (best && best[1] - best[0] > C.ballR * 2) {
+      const dl = best[0] > 0 ? best[0] : -1e9, dr = best[1] < W ? best[1] : 1e9;
+      if (b.x - C.ballR < dl) { b.x = dl + C.ballR; b.vx = Math.abs(b.vx) * 0.5; }
+      if (b.x + C.ballR > dr) { b.x = dr - C.ballR; b.vx = -Math.abs(b.vx) * 0.5; }
+    }
+  }
+  if (b.y - C.ballR > H) return 'fall';
+  // 범퍼·튕김 벽 → 바깥벽 순서로 2번 풀어서 서로 밀어내기를 막는다 (KS-007)
+  for (let pass = 0; pass < 2; pass++) {
+    m.bumpers.forEach((bm0, i) => {
+      const bm = bumperPos(bm0, t);
+      const dx = b.x - bm.x, dy = b.y - bm.y, d = Math.hypot(dx, dy), min = bm.r + C.ballR;
+      if (d < min && d > 0.0001) {
+        const nx = dx / d, ny = dy / d;
+        b.x = bm.x + nx * min; b.y = bm.y + ny * min;
+        const vn = b.vx * nx + b.vy * ny;
+        if (vn < 0) { b.vx -= 2 * vn * nx; b.vy -= 2 * vn * ny; }
+        const out = b.vx * nx + b.vy * ny;
+        if (out < C.bumperKick) { b.vx += (C.bumperKick - out) * nx; b.vy += (C.bumperKick - out) * ny; }
+        if (ev && ev.bumper) ev.bumper(i, bm, nx, ny);
+      }
+    });
+    m.bars.forEach((bar, i) => {
+      const p = closestOnSeg(bar, b.x, b.y), dx = b.x - p.x, dy = b.y - p.y, d = Math.hypot(dx, dy), min = C.ballR + C.barHalf;
+      if (d < min && d > 0.0001) {
+        const nx = dx / d, ny = dy / d;
+        b.x = p.x + nx * min; b.y = p.y + ny * min;
+        const vn = b.vx * nx + b.vy * ny;
+        if (vn < 0) {
+          b.vx -= (1 + C.barRest) * vn * nx; b.vy -= (1 + C.barRest) * vn * ny;
+          const out = b.vx * nx + b.vy * ny;
+          if (bar.kick && out < bar.kick) { b.vx += (bar.kick - out) * nx; b.vy += (bar.kick - out) * ny; }
+          if (-vn > 120 && ev && ev.bar) ev.bar(i, p);
+        }
+      }
+    });
+    clampWalls(b);
+  }
+  return null;
+}
+function closestOnSeg(bar, x, y) {
+  const dx = bar.x2 - bar.x1, dy = bar.y2 - bar.y1, l2 = dx * dx + dy * dy;
+  let t = l2 > 0 ? ((x - bar.x1) * dx + (y - bar.y1) * dy) / l2 : 0; t = Math.max(0, Math.min(1, t));
+  return { x: bar.x1 + dx * t, y: bar.y1 + dy * t };
+}
+
+function update(dt) {
+  if (state === 'title') { titleT += dt; return; }
+  if (state === 'over') { overT += dt; updateFx(dt); return; }
+  if (G.hitstop > 1e-6) { G.hitstop -= dt; updateFx(dt * 0.25); return; } // 0.05초 = 정확히 3틱 (KS-032)
+  G.t += dt; G.stageT += dt;
+  if (DBG.on && (DBG.invincible || DBG.bot)) G.tainted = true;
+  const b = G.ball, C = CONFIG, m = mapOf(G.stage);
+  const pads = padsAt(m, G.stageT);
+  const safe = G.stageT < G.netTime || G.phase === 'clear' || (DBG.on && DBG.invincible);
+
+  // 클리어 연출 중에는 게임을 멈춘다: 낙하·사격·점수 없음 (KS-001, KS-003)
+  if (G.phase === 'clear') {
+    G.clearT = Math.max(0, G.clearT - dt);
+    updateFx(dt);
+    if (G.clearT <= 0) enterStage(G.stage + 1);
+    return;
+  }
+
+  // 사격
+  G.cooldown -= dt;
+  G.ammo = Math.min(C.ammoMax, G.ammo + C.ammoRegen * dt);
+  const aim = getAim();
+  if (!aim.fire) G.needRelease = false;
+  if (aim.fire && !G.needRelease && G.cooldown <= 0) {
+    G.cooldown = C.fireCooldown; pending = null;
+    if (G.ammo >= 1) {
+      G.ammo -= 1; G.lastAim = { x: aim.x, y: aim.y };
+      G.bullets.push({ x: b.x + aim.x * C.ballR, y: b.y + aim.y * C.ballR, px: b.x, py: b.y, vx: aim.x * C.bulletSpeed, vy: aim.y * C.bulletSpeed, life: C.bulletLife });
+      b.vx -= aim.x * C.recoil; b.vy -= aim.y * C.recoil;
+      burst(b.x - aim.x * C.ballR, b.y - aim.y * C.ballR, '#ffd9a0', 4, 160, 0.18);
+      G.shake = Math.max(G.shake, 1.5);
+      SFX.shoot();
+    } else SFX.empty();
+  }
+
+  // 공 물리(바닥·구멍·범퍼·튕김 벽)
+  const fell = stepBall(b, m, G.stageT, dt, safe, {
+    pad: (x) => {
+      if (G.combo >= 2) floater(x, b.y - 24, '콤보 끝 ×' + G.combo, '#b9a6d6');
+      G.combo = 0; G.padFlash = 0.25;
+      burst(x, C.floorY, '#ff9a3c', 6, 120, 0.25); SFX.pad();
+    },
+    bumper: (i, bm, nx, ny) => {
+      G.score += C.bumperScore; G.bumperFlash[i] = 0.2;
+      burst(bm.x + nx * bm.r, bm.y + ny * bm.r, '#9fe8ff', 6, 140, 0.25); SFX.bumper();
+    },
+    bar: (i, p) => { G.barFlash[i] = 0.2; G.score += C.barScore; SFX.bar(); burst(p.x, p.y, '#c6ff9f', 5, 120, 0.2); },
+  });
+  b.spikeImmune = Math.max(0, b.spikeImmune - dt);
+  if (fell) { endGame('구멍 낙하 (' + m.name + ')'); return; }
+
+  // 적 생성
+  const spp = stageParams(G.stage);
+  if (G.phase === 'play') {
+    G.spawnTimer -= dt;
+    if (G.spawnTimer <= 0) {
+      spawnEnemy(pickType());
+      G.spawnTimer += spp.spawn * (0.8 + 0.4 * G.rng());
+      if (G.spawnTimer < 0.1) G.spawnTimer = 0.1;
+    }
+  }
+
+  // 총알
+  for (const bl of G.bullets) {
+    bl.px = bl.x; bl.py = bl.y;
+    bl.x += bl.vx * dt; bl.y += bl.vy * dt; bl.life -= dt;
+    if (bl.x < -20 || bl.x > W + 20 || bl.y < -40 || bl.y > H + 20) bl.life = 0;
+    if (bl.life <= 0) continue;
+    let hit = null, ht = 2; // 총알 경로에서 가장 먼저 닿는 적 (KS-016)
+    for (const e of G.enemies) {
+      if (e.dead) continue;
+      const tt = sweepT(bl.px, bl.py, bl.x, bl.y, e.x, e.y, e.r + C.bulletR);
+      if (tt !== null && tt < ht) { ht = tt; hit = e; }
+    }
+    if (hit) {
+      const e = hit; bl.life = 0; e.hp--; e.flash = 0.1;
+      if (e.hp <= 0) killEnemy(e, false); else { SFX.hit(); burst(bl.x, bl.y, '#ffffff', 4, 120, 0.2); }
+    }
+  }
+  G.bullets = G.bullets.filter(bl => bl.life > 0);
+  if (G.phase === 'play' && G.stageKills >= spp.kills) { clearStage(); updateFx(dt); return; } // 처치 목표 달성이 적 통과보다 먼저 (KS-002)
+
+  // 적
+  for (const e of G.enemies) {
+    if (e.dead) continue;
+    e.age += dt; e.flash = Math.max(0, e.flash - dt);
+    e.y += e.vy * dt;
+    if (e.type === 'zig') { const Z = CONFIG.enemies.zig; e.x = e.baseX + Math.sin(e.ph + e.age * Z.freq) * Z.amp; }
+    const dx = b.x - e.x, dy = b.y - e.y, d = Math.hypot(dx, dy);
+    if (d < e.r + C.ballR) {
+      if (e.type === 'spike') {
+        if (b.spikeImmune <= 0) {
+          b.spikeImmune = C.spikeImmune; e.hp--; e.flash = 0.15;
+          const nx = d > 0.001 ? dx / d : 0;
+          b.vy = Math.max(b.vy, 0) + C.spikeKnock; b.vx += nx * 220;
+          G.shake = Math.max(G.shake, C.shakeHurt * 0.7); G.hitstop = Math.max(G.hitstop, 0.06);
+          floater(b.x, b.y - 20, '가시!', '#ff4f8b');
+          burst(b.x, b.y, '#ff4f8b', 12, 220, 0.35); SFX.spike();
+          if (e.hp <= 0) killEnemy(e, false);
+        }
+      } else killEnemy(e, true);
+    }
+    if (!e.dead && e.y - e.r > C.floorY && G.stageKills < spp.kills) {
+      e.dead = true;
+      if (!(DBG.on && DBG.invincible)) G.shields--;
+      G.breachFlash = 0.35; G.shake = Math.max(G.shake, C.shakeHurt * 0.6);
+      floater(e.x, C.floorY - 20, '방어막 -1', '#ff5a5a', true);
+      SFX.breach();
+      if (G.shields <= 0) { endGame('방어막 붕괴 (' + m.name + ')'); return; }
+    }
+  }
+  G.enemies = G.enemies.filter(e => !e.dead);
+  if (G.phase === 'play' && G.stageKills >= spp.kills) clearStage();
+  updateFx(dt);
+}
+function updateFx(dt) {
+  for (const p of G.particles) { p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 300 * dt; p.vx *= (1 - 2 * dt); p.life -= dt; }
+  G.particles = G.particles.filter(p => p.life > 0);
+  for (const f of G.floaters) { f.y -= 40 * dt; f.life -= dt; }
+  G.floaters = G.floaters.filter(f => f.life > 0);
+  G.shake = Math.max(0, G.shake - CONFIG.shakeDecay * dt);
+  G.bumperFlash = G.bumperFlash.map(v => Math.max(0, v - dt));
+  G.barFlash = G.barFlash.map(v => Math.max(0, v - dt));
+  G.padFlash = Math.max(0, G.padFlash - dt);
+  G.breachFlash = Math.max(0, G.breachFlash - dt);
+}
+
+// ---------- 그리기 ----------
+const COL = { line: '#3b2357', pad: '#ff9a3c', padDark: '#b85a14', drain: '#09040f', text: '#fff4e6', dim: '#c9b8e2', ball: '#f4f1ff' };
+function roundRect(x, y, w, h, r) { ctx.beginPath(); ctx.moveTo(x + r, y); ctx.arcTo(x + w, y, x + w, y + h, r); ctx.arcTo(x + w, y + h, x, y + h, r); ctx.arcTo(x, y + h, x, y, r); ctx.arcTo(x, y, x + w, y, r); ctx.closePath(); }
+function text(s, x, y, size, color, align, weight) { ctx.font = (weight || 800) + ' ' + size + 'px system-ui, -apple-system, "Apple SD Gothic Neo", "Noto Sans KR", sans-serif'; ctx.fillStyle = color; ctx.textAlign = align || 'left'; ctx.textBaseline = 'middle'; ctx.fillText(s, x, y); }
+
+function drawField(m, t, netOn, netBlink) {
+  ctx.fillStyle = m.bg; ctx.fillRect(0, 0, W, H);
+  ctx.save(); ctx.globalAlpha = 0.6; ctx.strokeStyle = m.stripe; ctx.lineWidth = 10;
+  for (let i = -H; i < W + H; i += 34) { ctx.beginPath(); ctx.moveTo(i, 0); ctx.lineTo(i + H, H); ctx.stroke(); }
+  ctx.restore();
+  // 방어선
+  ctx.strokeStyle = G && G.breachFlash > 0 ? '#ff5a5a' : 'rgba(255,255,255,0.15)'; ctx.lineWidth = 2; ctx.setLineDash([6, 8]);
+  ctx.beginPath(); ctx.moveTo(0, CONFIG.floorY); ctx.lineTo(W, CONFIG.floorY); ctx.stroke(); ctx.setLineDash([]);
+  // 튕김 벽
+  m.bars.forEach((bar, i) => {
+    const f = G && G.barFlash[i] > 0;
+    ctx.lineCap = 'round';
+    ctx.strokeStyle = 'rgba(0,0,0,0.35)'; ctx.lineWidth = 12; ctx.beginPath(); ctx.moveTo(bar.x1 + 3, bar.y1 + 4); ctx.lineTo(bar.x2 + 3, bar.y2 + 4); ctx.stroke();
+    ctx.strokeStyle = f ? '#f4ffe8' : (bar.kick ? '#8fe36a' : '#6fa8c8'); ctx.lineWidth = 8; ctx.beginPath(); ctx.moveTo(bar.x1, bar.y1); ctx.lineTo(bar.x2, bar.y2); ctx.stroke();
+    ctx.strokeStyle = 'rgba(255,255,255,0.45)'; ctx.lineWidth = 2; ctx.beginPath(); ctx.moveTo(bar.x1, bar.y1 - 2); ctx.lineTo(bar.x2, bar.y2 - 2); ctx.stroke();
+  });
+  // 범퍼
+  m.bumpers.forEach((bm0, i) => {
+    const bm = bumperPos(bm0, t), f = G ? G.bumperFlash[i] : 0;
+    if (bm0.mx || bm0.my) { ctx.strokeStyle = 'rgba(159,232,255,0.18)'; ctx.lineWidth = 2; ctx.beginPath(); ctx.moveTo(bm0.x - Math.abs(bm0.mx || 0), bm0.y); ctx.lineTo(bm0.x + Math.abs(bm0.mx || 0), bm0.y); ctx.stroke(); }
+    ctx.fillStyle = f > 0 ? '#e9fbff' : '#2c5a74'; ctx.beginPath(); ctx.arc(bm.x, bm.y, bm.r, 0, 7); ctx.fill();
+    ctx.fillStyle = f > 0 ? '#9fe8ff' : '#58b8d8'; ctx.beginPath(); ctx.arc(bm.x, bm.y, bm.r * 0.62, 0, 7); ctx.fill();
+    ctx.fillStyle = m.bg; ctx.beginPath(); ctx.arc(bm.x, bm.y, bm.r * 0.25, 0, 7); ctx.fill();
+  });
+  // 구멍 + 패드
+  const fy = CONFIG.floorY, pads = padsAt(m, t);
+  ctx.fillStyle = COL.drain; ctx.fillRect(0, fy, W, H - fy);
+  ctx.fillStyle = '#3a0d1a'; for (let y = fy + 6; y < H; y += 8) ctx.fillRect(0, y, W, 2);
+  pads.forEach(([x0, x1]) => {
+    const w = x1 - x0; if (w <= 0) return;
+    ctx.fillStyle = COL.padDark; ctx.fillRect(x0, fy, w, H - fy);
+    ctx.fillStyle = G && G.padFlash > 0 ? '#ffd9a0' : COL.pad; ctx.fillRect(x0, fy, w, 12);
+    ctx.save(); ctx.beginPath(); ctx.rect(x0, fy + 12, w, H - fy - 12); ctx.clip();
+    ctx.fillStyle = '#ffb867'; for (let k = x0 - 40; k < x1 + 40; k += 22) { ctx.beginPath(); ctx.moveTo(k, H); ctx.lineTo(k + 10, H); ctx.lineTo(k + 38, fy + 12); ctx.lineTo(k + 28, fy + 12); ctx.closePath(); ctx.fill(); }
+    ctx.restore();
+  });
+  if (netOn && netBlink) {
+    ctx.strokeStyle = '#9fe8ff'; ctx.lineWidth = 2;
+    for (let x = 0; x <= W; x += 12) { if (onPad(pads, x + 6)) continue; ctx.beginPath(); ctx.moveTo(x, fy); ctx.lineTo(x + 6, fy + 8); ctx.lineTo(x + 12, fy); ctx.stroke(); }
+  }
+  ctx.fillStyle = 'rgba(255,255,255,0.12)'; ctx.fillRect(0, 0, 4, H); ctx.fillRect(W - 4, 0, 4, H);
+}
+function drawEnemy(e) {
+  const E = CONFIG.enemies[e.type], c = e.flash > 0 ? '#ffffff' : E.color;
+  ctx.save(); ctx.translate(e.x, e.y);
+  ctx.fillStyle = 'rgba(0,0,0,0.25)'; ctx.beginPath(); ctx.ellipse(3, e.r * 0.9, e.r * 0.9, e.r * 0.3, 0, 0, 7); ctx.fill();
+  ctx.fillStyle = c;
+  if (e.type === 'basic') { ctx.beginPath(); ctx.arc(0, 0, e.r, 0, 7); ctx.fill(); }
+  else if (e.type === 'tank') { roundRect(-e.r, -e.r, e.r * 2, e.r * 2, 6); ctx.fill(); }
+  else if (e.type === 'spike') {
+    ctx.rotate(e.age * 3); ctx.beginPath();
+    for (let i = 0; i < 16; i++) { const a = i / 16 * Math.PI * 2, rr = i % 2 ? e.r * 0.7 : e.r * 1.15; ctx.lineTo(Math.cos(a) * rr, Math.sin(a) * rr); }
+    ctx.closePath(); ctx.fill(); ctx.rotate(-e.age * 3);
+  } else { ctx.beginPath(); ctx.moveTo(0, -e.r * 1.2); ctx.lineTo(e.r, 0); ctx.lineTo(0, e.r * 1.2); ctx.lineTo(-e.r, 0); ctx.closePath(); ctx.fill(); }
+  ctx.fillStyle = '#1d0f2b';
+  ctx.beginPath(); ctx.arc(-e.r * 0.32, -e.r * 0.1, e.r * 0.16, 0, 7); ctx.arc(e.r * 0.32, -e.r * 0.1, e.r * 0.16, 0, 7); ctx.fill();
+  if (e.maxHp > 1) { for (let i = 0; i < e.maxHp; i++) { ctx.fillStyle = i < e.hp ? '#1d0f2b' : 'rgba(29,15,43,0.25)'; ctx.fillRect(-e.r * 0.5 + i * (e.r / e.maxHp), e.r * 0.35, e.r / e.maxHp - 2, 3); } }
+  ctx.restore();
+}
+// 이동 예고선: 지금 쏘면 공이 어디로 가는지(쏜 반대쪽) 보여준다
+function guideDir() {
+  const b = G.ball;
+  if (DBG.on && DBG.bot) return null;
+  const k = keyDir(); if (k) return { x: k.x, y: k.y, key: true };
+  if (ptr.down || ptr.hover) { const ax = ptr.x - b.x, ay = ptr.y - b.y, l = Math.hypot(ax, ay); if (l < 1) return null; return { x: ax / l, y: ay / l, key: false }; }
+  return null;
+}
+function guidePath(d) {
+  // 지금 한 발 쏘면 공이 갈 경로: 실제 물리(stepBall)로 계산 — 패드·구멍·범퍼·튕김 벽 포함
+  const C = CONFIG, m = mapOf(G.stage), b0 = G.ball;
+  const b = { x: b0.x, y: b0.y, vx: b0.vx - d.x * C.recoil, vy: b0.vy - d.y * C.recoil };
+  const steps = Math.round(C.guideTime / C.STEP), pts = [];
+  for (let i = 1; i <= steps; i++) {
+    const t = G.stageT + i * C.STEP, safe = t < G.netTime || (DBG.on && DBG.invincible);
+    const r = stepBall(b, m, t, C.STEP, safe, null);
+    pts.push([b.x, b.y]);
+    if (r === 'fall' || b.y - C.ballR > H) break;
+  }
+  return pts;
+}
+function drawGuide() {
+  if (G.phase !== 'play') return;
+  const d = guideDir(); if (!d) return;
+  const C = CONFIG, b = G.ball, ok = G.ammo >= 1;
+  const path = guidePath(d), every = Math.max(1, Math.floor(Math.round(C.guideTime / C.STEP) / C.guideDots));
+  const pts = path.filter((p, i) => (i + 1) % every === 0);
+  const col = ok ? '127,240,200' : '180,160,200';
+  pts.forEach((p, i) => { ctx.fillStyle = 'rgba(' + col + ',' + (0.75 - i / pts.length * 0.6) + ')'; ctx.beginPath(); ctx.arc(p[0], p[1], 3.2 - i / pts.length * 1.6, 0, 7); ctx.fill(); });
+  // 화살표: 쏜 직후 실제로 움직이는 방향(이미 날던 속도 포함, KS-028) — 약 0.13초 뒤 위치 쪽
+  const q = path[Math.min(path.length - 1, 7)];
+  let mx = q ? q[0] - b.x : -d.x, my = q ? q[1] - b.y : -d.y; const ml = Math.hypot(mx, my);
+  if (ml > 2) {
+    mx /= ml; my /= ml;
+    const r0 = C.ballR + 8, r1 = C.ballR + 30;
+    ctx.strokeStyle = 'rgba(' + col + ',0.95)'; ctx.fillStyle = ctx.strokeStyle; ctx.lineWidth = 4; ctx.lineCap = 'round';
+    ctx.beginPath(); ctx.moveTo(b.x + mx * r0, b.y + my * r0); ctx.lineTo(b.x + mx * r1, b.y + my * r1); ctx.stroke();
+    const hx = b.x + mx * (r1 + 8), hy = b.y + my * (r1 + 8), px = -my, py = mx;
+    ctx.beginPath(); ctx.moveTo(hx, hy); ctx.lineTo(hx - mx * 11 + px * 7, hy - my * 11 + py * 7); ctx.lineTo(hx - mx * 11 - px * 7, hy - my * 11 - py * 7); ctx.closePath(); ctx.fill();
+  }
+  // 사격 방향 점선
+  ctx.strokeStyle = 'rgba(255,217,160,0.35)'; ctx.lineWidth = 1.5; ctx.setLineDash([3, 6]);
+  ctx.beginPath(); ctx.moveTo(b.x + d.x * (C.ballR + 4), b.y + d.y * (C.ballR + 4));
+  if (d.key) ctx.lineTo(b.x + d.x * 90, b.y + d.y * 90); else ctx.lineTo(ptr.x, ptr.y);
+  ctx.stroke(); ctx.setLineDash([]);
+}
+function drawBall(b, ammo, aim) {
+  ctx.fillStyle = 'rgba(0,0,0,0.3)'; ctx.beginPath(); ctx.ellipse(b.x + 4, b.y + 5, CONFIG.ballR, CONFIG.ballR * 0.8, 0, 0, 7); ctx.fill();
+  const g = ctx.createRadialGradient(b.x - 4, b.y - 5, 2, b.x, b.y, CONFIG.ballR);
+  g.addColorStop(0, '#ffffff'); g.addColorStop(0.6, '#d8d2ee'); g.addColorStop(1, '#8a7fae');
+  ctx.fillStyle = b.spikeImmune > 0 ? '#ffb0c8' : g; ctx.beginPath(); ctx.arc(b.x, b.y, CONFIG.ballR, 0, 7); ctx.fill();
+  ctx.strokeStyle = '#ff9a3c'; ctx.lineWidth = 4; ctx.lineCap = 'round';
+  ctx.beginPath(); ctx.moveTo(b.x + aim.x * 8, b.y + aim.y * 8); ctx.lineTo(b.x + aim.x * 19, b.y + aim.y * 19); ctx.stroke();
+  const n = CONFIG.ammoMax, full = Math.floor(ammo);
+  for (let i = 0; i < n; i++) {
+    const a = -Math.PI / 2 + (i - (n - 1) / 2) * 0.32;
+    ctx.fillStyle = i < full ? '#ffd9a0' : 'rgba(255,217,160,0.18)';
+    ctx.beginPath(); ctx.arc(b.x + Math.cos(a) * 22, b.y + Math.sin(a) * 22, 2.6, 0, 7); ctx.fill();
+  }
+}
+function drawHUD() {
+  const m = mapOf(G.stage), spp = stageParams(G.stage), loop = loopOf(G.stage);
+  text(String(G.score), 16, 28, 28, COL.text, 'left', 900);
+  text('최고 ' + (G.tainted ? best : Math.max(best, G.score)), W - 16, 24, 14, COL.dim, 'right', 700);
+  for (let i = 0; i < CONFIG.shields; i++) {
+    const x = W - 22 - i * 22, y = 48; ctx.fillStyle = i < G.shields ? '#5ef2c2' : 'rgba(94,242,194,0.15)';
+    ctx.beginPath(); for (let k = 0; k < 6; k++) { const a = k / 6 * Math.PI * 2 + Math.PI / 6; ctx.lineTo(x + Math.cos(a) * 8, y + Math.sin(a) * 8); } ctx.closePath(); ctx.fill();
+  }
+  // 스테이지 진행 막대
+  const bx = 130, bw = 160, by = 20, prog = Math.min(1, G.stageKills / spp.kills);
+  text('STAGE ' + (G.stage + 1) + (loop ? ' · ' + (loop + 1) + '바퀴' : ''), W / 2, 12, 12, COL.dim, 'center', 800);
+  ctx.fillStyle = 'rgba(255,255,255,0.12)'; roundRect(bx, by, bw, 10, 5); ctx.fill();
+  if (prog > 0) { ctx.fillStyle = '#ffe14d'; roundRect(bx, by, Math.max(10, bw * prog), 10, 5); ctx.fill(); }
+  text(Math.min(G.stageKills, spp.kills) + ' / ' + spp.kills, W / 2, 42, 13, COL.text, 'center', 800);
+  if (G.combo > 0) {
+    const mm = mult();
+    text('공중 콤보 ' + G.combo, 16, 58, 15, '#ffe14d', 'left', 800);
+    text('×' + mm.toFixed(2), 16, 80, 20 + Math.min(G.combo, 12), '#ffe14d', 'left', 900);
+  }
+  // 스테이지 시작 배너
+  if (G.phase === 'play' && G.stageT < CONFIG.introTime) {
+    const a = Math.min(1, (CONFIG.introTime - G.stageT) / 0.5);
+    ctx.globalAlpha = a;
+    ctx.fillStyle = 'rgba(0,0,0,0.45)'; ctx.fillRect(0, 222, W, 74);
+    text('STAGE ' + (G.stage + 1) + '  ' + m.name, W / 2, 248, 24, COL.text, 'center', 900);
+    text('적 ' + spp.kills + '마리 처치하면 클리어', W / 2, 276, 14, '#ffe14d', 'center', 700);
+    ctx.globalAlpha = 1;
+  }
+  if (G.stage === 0 && G.t < CONFIG.hintTime + 1) {
+    const a = Math.min(1, (CONFIG.hintTime + 1 - G.t) / 1.0);
+    ctx.globalAlpha = a;
+    text('초록 화살표 쪽으로 날아간다 (쏜 반대쪽)', W / 2, 150, 17, '#7ff0c8', 'center', 800);
+    text('아래로 쏘면 뜨고, 위로 쏘면 적을 맞힌다', W / 2, 176, 14, COL.dim, 'center', 600);
+    ctx.globalAlpha = 1;
+  }
+  if (G.phase === 'play' && G.stageT < G.netTime) {
+    text('구멍에 빠지면 끝 · 그물 ' + Math.max(0, Math.ceil(G.netTime - G.stageT)) + '초', W / 2, 650, 13, '#9fe8ff', 'center', 700);
+  }
+  if (G.phase === 'clear') {
+    ctx.fillStyle = 'rgba(0,0,0,0.35)'; ctx.fillRect(0, 230, W, 130);
+    text('STAGE ' + (G.stage + 1) + ' 클리어!', W / 2, 280, 34, '#ffe14d', 'center', 900);
+    text('다음: ' + mapOf(G.stage + 1).name, W / 2, 360 - 12, 15, COL.text, 'center', 700);
+  }
+}
+function render() {
+  const dpr = view.dpr;
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.fillStyle = '#120819'; ctx.fillRect(0, 0, cv.width, cv.height);
+  ctx.setTransform(view.s * dpr, 0, 0, view.s * dpr, view.ox * dpr, view.oy * dpr);
+  ctx.save(); ctx.beginPath(); ctx.rect(0, 0, W, H); ctx.clip();
+  if (state === 'title' || !G) { renderTitle(); ctx.restore(); drawDebug(); return; }
+  const sh = G.shake; if (sh > 0) ctx.translate((Math.random() - 0.5) * sh * 2, (Math.random() - 0.5) * sh * 2);
+  const netOn = G.stageT < G.netTime || G.phase === 'clear';
+  const left = G.netTime - G.stageT;
+  const netBlink = netOn && (G.phase === 'clear' || left > 1.5 || Math.floor(G.stageT * 8) % 2 === 0);
+  drawField(mapOf(G.stage), G.stageT, netOn, netBlink);
+  for (const e of G.enemies) drawEnemy(e);
+  ctx.fillStyle = '#ffd9a0'; for (const bl of G.bullets) { ctx.beginPath(); ctx.arc(bl.x, bl.y, CONFIG.bulletR, 0, 7); ctx.fill(); }
+  for (const p of G.particles) { ctx.globalAlpha = Math.max(0, p.life / p.max); ctx.fillStyle = p.color; ctx.fillRect(p.x - p.size / 2, p.y - p.size / 2, p.size, p.size); }
+  ctx.globalAlpha = 1;
+  if (state === 'play' && !autoPaused) drawGuide();
+  if (state === 'play' || overT < 0.05) drawBall(G.ball, G.ammo, G.lastAim);
+  for (const f of G.floaters) { ctx.globalAlpha = Math.min(1, f.life * 2); text(f.text, f.x, f.y, f.big ? 18 : 14, f.color, 'center', 900); }
+  ctx.globalAlpha = 1;
+  if (G.breachFlash > 0) { ctx.fillStyle = 'rgba(255,60,80,' + (G.breachFlash * 0.5) + ')'; ctx.fillRect(0, 0, W, H); }
+  if (DBG.on && DBG.hitbox) drawHitboxes();
+  drawHUD();
+  if (state === 'over') renderOver();
+  if (autoPaused && state === 'play') { ctx.fillStyle = 'rgba(18,8,25,0.75)'; ctx.fillRect(0, 0, W, H); text('일시정지', W / 2, H / 2 - 16, 32, COL.text, 'center', 900); text('탭하거나 아무 키나 누르면 계속', W / 2, H / 2 + 20, 15, COL.dim, 'center', 700); }
+  ctx.restore();
+  drawDebug();
+}
+function renderTitle() {
+  const m = CONFIG.maps[0];
+  drawField(m, 0, false, false);
+  const t = titleT;
+  const demo = [{ type: 'basic', x: 140, y: 150 + Math.sin(t * 2) * 4 }, { type: 'tank', x: 310, y: 110 }, { type: 'spike', x: 230, y: 70 }, { type: 'zig', x: 80, y: 85 }];
+  demo.forEach(d => drawEnemy({ ...d, r: CONFIG.enemies[d.type].r, hp: CONFIG.enemies[d.type].hp, maxHp: CONFIG.enemies[d.type].hp, flash: 0, age: t }));
+  const by = 470 + Math.sin(t * 3) * 10;
+  ctx.strokeStyle = 'rgba(255,217,160,0.5)'; ctx.lineWidth = 2; ctx.setLineDash([4, 6]);
+  ctx.beginPath(); ctx.moveTo(210, by); ctx.lineTo(140, 160); ctx.stroke(); ctx.setLineDash([]);
+  const ax = -70, ay = 160 - 470, al = Math.hypot(ax, ay);
+  drawBall({ x: 210, y: by, spikeImmune: 0 }, 4, { x: ax / al, y: ay / al });
+  text('반동', W / 2, 228, 64, COL.text, 'center', 900);
+  text('KICKSHOT', W / 2, 280, 30, '#ff9a3c', 'center', 900);
+  text('쏜 반대쪽으로 날아가는 핀볼 슈팅 · 6개 맵', W / 2, 410, 15, COL.dim, 'center', 700);
+  ctx.fillStyle = 'rgba(18,8,25,0.72)'; roundRect(30, 530, W - 60, 120, 12); ctx.fill();
+  text('PC  방향키(누른 채)로 그쪽에 사격 · 마우스 클릭도 됨', W / 2, 556, 13, COL.text, 'center', 700);
+  text('모바일  누른 곳으로 사격 (누르고 있으면 연사)', W / 2, 580, 13, COL.text, 'center', 700);
+  text('적을 정해진 수만큼 잡으면 다음 맵 · 구멍은 피하기', W / 2, 604, 13, COL.dim, 'center', 600);
+  if (Math.floor(t * 2) % 2 === 0) text('탭 또는 아무 키로 시작', W / 2, 632, 16, '#ffe14d', 'center', 900);
+  if (best > 0) text('최고 점수 ' + best, W / 2, 666, 14, COL.text, 'center', 800);
+}
+function renderOver() {
+  ctx.fillStyle = 'rgba(18,8,25,0.8)'; ctx.fillRect(0, 0, W, H);
+  text('게임 오버', W / 2, 200, 40, COL.text, 'center', 900);
+  text(G.cause, W / 2, 242, 16, '#ff9a8a', 'center', 700);
+  text('STAGE ' + (G.stage + 1) + ' 도달', W / 2, 282, 20, COL.text, 'center', 900);
+  text(String(G.score), W / 2, 340, 56, '#ffe14d', 'center', 900);
+  text(G.tainted ? '디버그 판이라 기록 저장 안 함' : G.newBest ? '최고 기록 갱신!' : '최고 ' + best, W / 2, 388, 16, G.newBest ? '#5ef2c2' : COL.dim, 'center', 800);
+  text('버틴 시간 ' + G.t.toFixed(1) + '초 · 최대 콤보 ' + G.maxCombo + ' · 처치 ' + G.kills, W / 2, 422, 14, COL.dim, 'center', 600);
+  if (overT >= CONFIG.restartDelay && Math.floor(overT * 2) % 2 === 0) text('탭 또는 아무 키로 다시 (1스테이지부터)', W / 2, 486, 17, COL.text, 'center', 900);
+}
+function drawHitboxes() {
+  const m = mapOf(G.stage);
+  ctx.lineWidth = 1;
+  ctx.strokeStyle = '#00ff66'; ctx.beginPath(); ctx.arc(G.ball.x, G.ball.y, CONFIG.ballR, 0, 7); ctx.stroke();
+  ctx.strokeStyle = '#ff00ff'; for (const e of G.enemies) { ctx.beginPath(); ctx.arc(e.x, e.y, e.r, 0, 7); ctx.stroke(); }
+  ctx.strokeStyle = '#ffff00'; for (const bl of G.bullets) { ctx.beginPath(); ctx.arc(bl.x, bl.y, CONFIG.bulletR, 0, 7); ctx.stroke(); }
+  ctx.strokeStyle = '#00ffff'; for (const b0 of m.bumpers) { const bm = bumperPos(b0, G.stageT); ctx.beginPath(); ctx.arc(bm.x, bm.y, bm.r, 0, 7); ctx.stroke(); }
+  ctx.strokeStyle = '#00ffff'; for (const bar of m.bars) { ctx.beginPath(); ctx.moveTo(bar.x1, bar.y1); ctx.lineTo(bar.x2, bar.y2); ctx.stroke(); }
+  ctx.strokeStyle = '#ff3333'; const pads = padsAt(m, G.stageT); let x = 0;
+  for (const p of pads) { if (p[0] > x) ctx.strokeRect(x, CONFIG.floorY, p[0] - x, H - CONFIG.floorY); x = Math.max(x, p[1]); }
+  if (x < W) ctx.strokeRect(x, CONFIG.floorY, W - x, H - CONFIG.floorY);
+}
+function drawDebug() {
+  if (!DBG.on) return;
+  const dpr = view.dpr; ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  const lines = [
+    'DEBUG  FPS ' + DBG.fps.toFixed(0) + '  속도 ' + DBG.speeds[DBG.speedIdx] + 'x' + (DBG.paused ? ' [정지]' : ''),
+    G ? ('시간 ' + G.t.toFixed(1) + 's  스테이지 ' + (G.stage + 1) + ' ' + mapOf(G.stage).name + ' (' + G.stageT.toFixed(1) + 's)  적 ' + G.enemies.length + ' 탄 ' + G.bullets.length + ' 파티클 ' + G.particles.length) : '대기',
+    G ? ('시드 ' + G.seed + (DBG.fixedSeed !== null ? ' (고정)' : '') + '  무적 ' + (DBG.invincible ? 'ON' : 'off') + '  봇 ' + (DBG.bot ? 'ON' : 'off')) : '',
+    'D 끄기 I무적 1-4속도 P정지 N한칸 B봇 H히트박스 L시드고정 ]스테이지 클리어 E적생성',
+  ];
+  if (DBG.log.length) { const r = DBG.log[DBG.log.length - 1]; lines.push('직전 판: ' + r.survival + 's ' + r.score + '점 S' + r.stage + ' ' + r.cause + ' 시드 ' + r.seed); }
+  ctx.font = '600 11px ui-monospace, monospace'; ctx.textAlign = 'left'; ctx.textBaseline = 'top';
+  const w = Math.min(view.cw - 8, 500);
+  ctx.fillStyle = 'rgba(0,0,0,0.7)'; ctx.fillRect(4, view.ch - lines.length * 15 - 10, w, lines.length * 15 + 6);
+  ctx.fillStyle = '#9fffb0'; lines.forEach((l, i) => ctx.fillText(l, 8, view.ch - lines.length * 15 - 6 + i * 15, w - 8));
+}
+
+// ---------- 메인 루프(고정 간격 업데이트 + 렌더 분리) ----------
+let lastT = performance.now(), acc = 0;
+function frame(now) {
+  let dt = (now - lastT) / 1000; lastT = now;
+  if (!(dt >= 0)) dt = 0; if (dt > CONFIG.MAX_FRAME) dt = CONFIG.MAX_FRAME;
+  DBG.frames++; DBG.fpsT += dt; if (DBG.fpsT >= 0.5) { DBG.fps = DBG.frames / DBG.fpsT; DBG.frames = 0; DBG.fpsT = 0; }
+  const scale = DBG.on ? DBG.speeds[DBG.speedIdx] : 1;
+  const paused = (DBG.on && DBG.paused) || (autoPaused && state === 'play');
+  if (!paused) {
+    acc += dt * scale;
+    let n = 0;
+    while (acc >= CONFIG.STEP && n < 60) { update(CONFIG.STEP); acc -= CONFIG.STEP; n++; }
+    if (n >= 60) acc = 0;
+  } else if (DBG.stepOnce) { update(CONFIG.STEP); }
+  DBG.stepOnce = false;
+  render();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+
+// QA용 훅
+window.__KS = {
+  get state() { return state; }, get G() { return G; }, CONFIG, DBG,
+  start: () => { startGame(); },
+  sim(seconds) { const n = Math.round(seconds / CONFIG.STEP); for (let i = 0; i < n && state === 'play'; i++) update(CONFIG.STEP); return state; },
+  over: () => { overT = CONFIG.restartDelay; },
+  goStage: (n) => { enterStage(n); G.tainted = true; },
+  guidePath: (dx, dy) => { const l = Math.hypot(dx, dy); return guidePath({ x: dx / l, y: dy / l }); },
+};
+}
+</script>
+
+</body></html>
